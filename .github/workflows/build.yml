@@ -1,0 +1,124 @@
+name: Build & Inject Miz0 FF Mod
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Direct download URL to a clean decrypted Free Fire .ipa (leave blank for .dylib only)"
+        required: false
+        default: ""
+        type: string
+      custom_name:
+        description: "Custom Home Screen app name"
+        required: false
+        default: "Miz0 FF"
+        type: string
+      custom_bundle_id:
+        description: "Custom Bundle ID for side-by-side install (e.g. com.miz0.freefire)"
+        required: false
+        default: ""
+        type: string
+      strip_extensions:
+        description: "Remove PlugIns/Watch extensions to save BariStore weekly App IDs"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compile Miz0FFMod.dylib (ARM64 Stealth Build)
+        run: |
+          xcrun -sdk iphoneos clang++ \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -dynamiclib \
+            -fobjc-arc \
+            -fvisibility=hidden \
+            -O2 \
+            -framework UIKit \
+            -framework Foundation \
+            -framework QuartzCore \
+            -framework CoreGraphics \
+            -install_name @executable_path/Frameworks/Miz0FFMod.dylib \
+            -o Miz0FFMod.dylib \
+            Miz0FFMod.mm
+          strip -x Miz0FFMod.dylib
+
+      - name: Upload Miz0FFMod.dylib
+        uses: actions/upload-artifact@v7
+        with:
+          path: Miz0FFMod.dylib
+          archive: false
+          retention-days: 7
+
+      - name: Build insert_dylib & Inject Into Clean IPA
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.ipa_url != '' }}
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+          CUSTOM_NAME: ${{ inputs.custom_name }}
+          CUSTOM_BUNDLE_ID: ${{ inputs.custom_bundle_id }}
+          STRIP_EXTENSIONS: ${{ inputs.strip_extensions }}
+        run: |
+          set -euo pipefail
+
+          git clone --depth 1 https://github.com/tyilo/insert_dylib.git /tmp/insert_dylib_src
+          MAIN_C=$(find /tmp/insert_dylib_src -name "main.c" | head -n 1)
+          clang -O2 "$MAIN_C" -o /tmp/insert_dylib
+
+          curl -fL --retry 3 "$IPA_URL" -o input.ipa
+          if ! file input.ipa | grep -qi "zip"; then
+            echo "ERROR: The URL did not return a valid .ipa archive."
+            exit 1
+          fi
+
+          unzip -q input.ipa -d workdir
+          rm -f input.ipa
+
+          APP_DIR=$(find workdir/Payload -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_DIR" ]; then
+            echo "ERROR: No .app bundle found inside Payload/."
+            exit 1
+          fi
+
+          PLIST="$APP_DIR/Info.plist"
+          EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST")
+          BINARY_PATH="$APP_DIR/$EXEC_NAME"
+
+          rm -rf "$APP_DIR/_CodeSignature" "$APP_DIR/embedded.mobileprovision"
+          if [ "$STRIP_EXTENSIONS" = "true" ]; then
+            rm -rf "$APP_DIR/PlugIns" "$APP_DIR/Watch"
+          fi
+
+          if [ -n "$CUSTOM_NAME" ]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $CUSTOM_NAME" "$PLIST" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $CUSTOM_NAME" "$PLIST"
+          fi
+
+          if [ -n "$CUSTOM_BUNDLE_ID" ]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $CUSTOM_BUNDLE_ID" "$PLIST"
+          fi
+
+          mkdir -p "$APP_DIR/Frameworks"
+          cp Miz0FFMod.dylib "$APP_DIR/Frameworks/Miz0FFMod.dylib"
+
+          /tmp/insert_dylib --strip-codesig --inplace --all-yes \
+            "@executable_path/Frameworks/Miz0FFMod.dylib" \
+            "$BINARY_PATH"
+
+          otool -L "$BINARY_PATH" | grep "Miz0FFMod.dylib"
+
+          (cd workdir && zip -qry -1 ../Miz0FFMod_Patched.ipa Payload)
+          rm -rf workdir
+
+      - name: Upload Patched IPA
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.ipa_url != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: Miz0FFMod_Patched.ipa
+          archive: false
+          retention-days: 1
